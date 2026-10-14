@@ -29,6 +29,7 @@ class Save:
         manifest_path="res/data.json",
         subject_ids=None,
         study_filter=None,
+        targeting_token=None,
     ):
         if not rdssdir:
             raise ValueError(
@@ -36,7 +37,10 @@ class Save:
             )
 
         results = ID_COMPARISONS(
-            rdss_dir=rdssdir, token=token, daysago=daysago
+            rdss_dir=rdssdir,
+            token=token,
+            daysago=daysago,
+            targeting_token=targeting_token,
         ).compare_ids()
         self.matches = results["matches"]
         self.dupes = results["duplicates"]
@@ -45,6 +49,7 @@ class Save:
         self.OBS_DIR = obsdir
         self.RDSS_DIR = rdssdir
         self.token = token
+        self.targeting_token = targeting_token
         self.daysago = daysago
         self.symlink = symlink
         self.manifest_path = manifest_path
@@ -374,6 +379,7 @@ class Save:
             rdss_dir=rdss_dir,
             token=token,
             daysago=daysago,
+            targeting_token=getattr(self, "targeting_token", None),
         )._return_report()
         return report_df
 

@@ -256,6 +256,7 @@ def test_main_smoke_invokes_pipe_and_group(monkeypatch):
             ggir_only=False,
             subject_ids=None,
             study_filter=None,
+            targeting_token=None,
         ):
             call_state["pipe_args"] = {
                 "token": token,
@@ -267,6 +268,7 @@ def test_main_smoke_invokes_pipe_and_group(monkeypatch):
                 "ggir_only": ggir_only,
                 "subject_ids": subject_ids,
                 "study_filter": study_filter,
+                "targeting_token": targeting_token,
             }
 
         def run_pipe(self):
@@ -295,6 +297,8 @@ def test_main_smoke_invokes_pipe_and_group(monkeypatch):
     _install_module(monkeypatch, "act.utils.pipe", pipe_mod)
     _install_module(monkeypatch, "act.utils.group", group_mod)
 
+    monkeypatch.setenv("TARGETING_TOKEN", "")
+    monkeypatch.setenv("DEBRIEF_FITNESS_TOKEN", "")
     monkeypatch.setattr(
         sys,
         "argv",
@@ -324,6 +328,7 @@ def test_main_smoke_invokes_pipe_and_group(monkeypatch):
         "ggir_only": False,
         "subject_ids": None,
         "study_filter": "both",
+        "targeting_token": None,
     }
     assert call_state["run_pipe"] == 1
     assert call_state["group_systems"] == ["local", "person", "local", "session"]
@@ -344,6 +349,7 @@ def test_main_manifest_only_skips_plotting(monkeypatch):
             ggir_only=False,
             subject_ids=None,
             study_filter=None,
+            targeting_token=None,
         ):
             call_state["pipe_args"] = {
                 "token": token,
@@ -355,6 +361,7 @@ def test_main_manifest_only_skips_plotting(monkeypatch):
                 "ggir_only": ggir_only,
                 "subject_ids": subject_ids,
                 "study_filter": study_filter,
+                "targeting_token": targeting_token,
             }
 
         def run_pipe(self):
@@ -383,6 +390,8 @@ def test_main_manifest_only_skips_plotting(monkeypatch):
     _install_module(monkeypatch, "act.utils.pipe", pipe_mod)
     _install_module(monkeypatch, "act.utils.group", group_mod)
 
+    monkeypatch.setenv("TARGETING_TOKEN", "")
+    monkeypatch.setenv("DEBRIEF_FITNESS_TOKEN", "")
     monkeypatch.setattr(
         sys,
         "argv",
@@ -412,6 +421,7 @@ def test_main_manifest_only_skips_plotting(monkeypatch):
         "ggir_only": False,
         "subject_ids": None,
         "study_filter": "both",
+        "targeting_token": None,
     }
     assert call_state["run_pipe"] == 1
     assert call_state["group_inits"] == 0
@@ -432,6 +442,7 @@ def test_main_reconcile_only_returns_zero_and_skips_plotting(monkeypatch):
             ggir_only=False,
             subject_ids=None,
             study_filter=None,
+            targeting_token=None,
         ):
             call_state["pipe_args"] = {
                 "token": token,
@@ -443,6 +454,7 @@ def test_main_reconcile_only_returns_zero_and_skips_plotting(monkeypatch):
                 "ggir_only": ggir_only,
                 "subject_ids": subject_ids,
                 "study_filter": study_filter,
+                "targeting_token": targeting_token,
             }
 
         def run_pipe(self):
@@ -474,6 +486,8 @@ def test_main_reconcile_only_returns_zero_and_skips_plotting(monkeypatch):
     _install_module(monkeypatch, "act.utils.pipe", pipe_mod)
     _install_module(monkeypatch, "act.utils.group", group_mod)
 
+    monkeypatch.setenv("TARGETING_TOKEN", "")
+    monkeypatch.setenv("DEBRIEF_FITNESS_TOKEN", "")
     monkeypatch.setattr(
         sys,
         "argv",
@@ -503,6 +517,7 @@ def test_main_reconcile_only_returns_zero_and_skips_plotting(monkeypatch):
         "ggir_only": False,
         "subject_ids": None,
         "study_filter": "both",
+        "targeting_token": None,
     }
     assert call_state["run_pipe"] == 1
     assert call_state["group_inits"] == 0
@@ -521,6 +536,7 @@ def test_main_reconcile_only_returns_nonzero_on_failures(monkeypatch):
             ggir_only=False,
             subject_ids=None,
             study_filter=None,
+            targeting_token=None,
         ):
             pass
 
@@ -586,6 +602,7 @@ def test_main_manifest_only_returns_nonzero_on_rebuild_error(monkeypatch):
             ggir_only=False,
             subject_ids=None,
             study_filter=None,
+            targeting_token=None,
         ):
             pass
 

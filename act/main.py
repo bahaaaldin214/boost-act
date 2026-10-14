@@ -40,8 +40,8 @@ def _daysago_type(value: str) -> int:
 
 
 def _token_type(value: str) -> str:
-    # Allow empty default so --ggir-only can omit --token; main() enforces
-    # non-empty token for ingest modes.
+    # Allow empty: --token may be omitted with --ggir-only (main() enforces it for
+    # ingest modes) and --targeting-token is optional.
     return value
 
 
@@ -71,7 +71,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--token",
         type=_token_type,
         default="",
-        help="RedCap API token (required for ingest modes; optional with --ggir-only)",
+        help=(
+            "Observational REDCap API token (BOOST_TOKEN) for reports 43327/41693 "
+            "(required for ingest modes; optional with --ggir-only)"
+        ),
+    )
+    parser.add_argument(
+        "--targeting-token",
+        type=_token_type,
+        default="",
+        dest="targeting_token",
+        help=(
+            "Intervention/Targeting REDCap API token for report 53846 "
+            "(defaults to TARGETING_TOKEN or DEBRIEF_FITNESS_TOKEN env). "
+            "Pass empty string to skip INT report."
+        ),
     )
     parser.add_argument(
         "--daysago",
@@ -139,6 +153,17 @@ def main(argv: list[str] | None = None) -> int:
         logging.error("--token is required unless --ggir-only is set")
         return 2
 
+    targeting_token = (
+        (args.targeting_token or "").strip()
+        or os.environ.get("TARGETING_TOKEN", "").strip()
+        or os.environ.get("DEBRIEF_FITNESS_TOKEN", "").strip()
+    )
+    if not targeting_token and not args.ggir_only:
+        logging.warning(
+            "No Targeting token (--targeting-token / TARGETING_TOKEN); "
+            "INT report 53846 will be skipped"
+        )
+
     from act.utils.group import Group
     from act.utils.pipe import Pipe
 
@@ -152,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
         ggir_only=args.ggir_only,
         subject_ids=_parse_subjects(args.subjects),
         study_filter=args.study,
+        targeting_token=targeting_token or None,
     )
 
     try:

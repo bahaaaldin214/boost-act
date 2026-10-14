@@ -79,10 +79,12 @@ class Pipe:
         ggir_only=False,
         subject_ids=None,
         study_filter=None,
+        targeting_token=None,
     ):
         # ensure class attrs are set for everyone (Pipe.INT_DIR etc.)
         type(self).configure(system)
         self.token = token
+        self.targeting_token = targeting_token
         self.daysago = daysago
         self.system = system
         self.output_dir = output_dir
@@ -122,6 +124,7 @@ class Pipe:
             symlink=False,
             subject_ids=self.subject_ids,
             study_filter=self.study_filter,
+            targeting_token=self.targeting_token,
         )
 
         try:
