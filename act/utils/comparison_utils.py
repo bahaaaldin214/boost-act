@@ -347,20 +347,25 @@ class ID_COMPARISONS:
         if not df.empty:
             df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
 
+            # Nothing before the study start is ever processed.
+            df = df[df["Date"] >= "2024-08-05"]
             if daysago:
                 cutoff_date = datetime.today() - timedelta(days=daysago)
+                # A participant with any new file brings all their files, so a newly
+                # landed visit (e.g. ses-4) also backfills earlier visits that were
+                # never staged. Already-staged files are skipped by Save.
+                recent_ids = set(df.loc[df["Date"] >= cutoff_date, "ID"])
+                backfill = df[df["ID"].isin(recent_ids) & (df["Date"] < cutoff_date)]
                 logger.info(
-                    "Applying RDSS recency filter: last %s days (cutoff=%s)",
+                    "Applying RDSS recency filter: last %s days (cutoff=%s); "
+                    "%s participants with new files, %s older files of theirs kept",
                     daysago,
                     cutoff_date.date(),
+                    len(recent_ids),
+                    len(backfill),
                 )
-                df = df[
-                    df["Date"] >= cutoff_date
-                ]  # Filter files within the last `daysago` days
+                df = df[df["ID"].isin(recent_ids)]
             else:
-                df = df[
-                    df["Date"] >= "2024-08-05"
-                ]  # Filter out rows before the threshold date
                 logger.info(
                     "Applying default RDSS date threshold filter: %s",
                     "2024-08-05",

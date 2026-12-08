@@ -92,3 +92,23 @@ def test_return_report_routes_only_clean_obs_int_pairs_to_duplicates():
     assert pairs == {("1369", "7178"), ("1369", "8066"), ("1234", "7065"), ("1234", "8062")}
     assert all(str(b).isdigit() for b in dupes["boost_id"])
     assert set(cleaned["boost_id"]) == {"7222"}
+
+
+def test_rdss_recency_keeps_older_files_of_participants_with_new_ones(tmp_path):
+    """A new visit pulls in that participant's older files; idle participants stay out."""
+    from datetime import datetime, timedelta
+
+    recent = (datetime.today() - timedelta(days=5)).strftime("%Y-%m-%d")
+    for name in (
+        "1234 (2025-01-10)RAW.csv",  # older visit of a participant with a new one
+        f"1234 ({recent})RAW.csv",   # new visit
+        "1300 (2025-02-01)RAW.csv",  # participant with nothing new
+        "1234 (2024-01-01)RAW.csv",  # before study start: never kept
+    ):
+        (tmp_path / name).write_text("x")
+    comp = _MOD.ID_COMPARISONS.__new__(_MOD.ID_COMPARISONS)
+    comp.rdss_dir = str(tmp_path)
+    out = comp._rdss_file_list(pd.DataFrame(), daysago=30)
+    df = out[0] if isinstance(out, tuple) else out
+    kept = sorted(df["filename"])
+    assert kept == sorted(["1234 (2025-01-10)RAW.csv", f"1234 ({recent})RAW.csv"])
