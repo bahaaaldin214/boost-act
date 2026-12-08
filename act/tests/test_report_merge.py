@@ -50,3 +50,45 @@ def test_normalize_id_cell_strips_float_dot_zero():
     assert _MOD._normalize_id_cell(8078.0) == "8078"
     assert _MOD._normalize_id_cell("nan") == ""
     assert _MOD._normalize_id_cell("7178, 8066") == "7178, 8066"
+
+
+def test_merge_splits_combined_dual_enrollment_cell():
+    """A '7178, 8066' cell plus a separate INT row for 8066 yields two clean ids."""
+    obs = pd.DataFrame([{"boost_id": "7178, 8066", "lab_id": "1369", "_source": "obs:43327"}])
+    intv = pd.DataFrame([{"boost_id": "8066", "lab_id": "1369", "_source": "int:53846"}])
+    merged = _merge([obs, intv])
+    by_boost = {str(r.boost_id): str(r.lab_id) for r in merged.itertuples()}
+    assert by_boost == {"7178": "1369", "8066": "1369"}
+
+
+def _return_report_with(frames):
+    """Run _return_report on canned report frames (no network)."""
+    comp = _MOD.ID_COMPARISONS.__new__(_MOD.ID_COMPARISONS)
+    comp.report_sources = [("obs", i) for i in range(len(frames))]
+    it = iter(frames)
+    comp._fetch_report_csv = lambda project, report_id: next(it)
+    return comp._return_report()
+
+
+def test_return_report_routes_only_clean_obs_int_pairs_to_duplicates():
+    """Combined cells become an OBS+INT pair; a lab shared by two INT ids is skipped."""
+    obs = pd.DataFrame(
+        [
+            {"boost_id": "7178, 8066", "lab_id": "1369", "_source": "obs:43327"},
+            {"boost_id": "7065", "lab_id": "1234", "_source": "obs:43327"},
+            {"boost_id": "7222", "lab_id": "1417", "_source": "obs:43327"},
+        ]
+    )
+    intv = pd.DataFrame(
+        [
+            {"boost_id": "8066", "lab_id": "1369", "_source": "int:53846"},
+            {"boost_id": "8062", "lab_id": "1234", "_source": "int:53846"},
+            {"boost_id": "8501", "lab_id": "1600", "_source": "int:53846"},
+            {"boost_id": "8502", "lab_id": "1600", "_source": "int:53846"},
+        ]
+    )
+    cleaned, dupes = _return_report_with([obs, intv])
+    pairs = {(str(r.lab_id), str(r.boost_id)) for r in dupes.itertuples()}
+    assert pairs == {("1369", "7178"), ("1369", "8066"), ("1234", "7065"), ("1234", "8062")}
+    assert all(str(b).isdigit() for b in dupes["boost_id"])
+    assert set(cleaned["boost_id"]) == {"7222"}

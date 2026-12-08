@@ -39,6 +39,17 @@ def _normalize_id_cell(value) -> str:
         return text
 
 
+def _split_boost_cell(text: str) -> list[str]:
+    """'7178, 8066' -> ['7178', '8066']; single ids pass through normalized.
+
+    A combined cell means one person enrolled in both studies under one lab_id.
+    Splitting it here lets a second report that lists the INT id on its own row
+    (e.g. Targeting 53846) merge cleanly instead of leaving a non-numeric boost_id.
+    """
+    parts = [p.strip() for p in text.replace(";", ",").split(",")]
+    return [_normalize_id_cell(p) for p in parts if _normalize_id_cell(p)]
+
+
 class ID_COMPARISONS:
 
     def __init__(
@@ -184,21 +195,21 @@ class ID_COMPARISONS:
         merged: dict[str, tuple[str, str]] = {}
         for frame in frames:
             for _, row in frame.iterrows():
-                boost = _normalize_id_cell(row["boost_id"])
                 lab = _normalize_id_cell(row["lab_id"])
                 src = str(row.get("_source", ""))
-                if not boost or not lab:
-                    continue
-                if boost in merged and merged[boost][0] != lab:
-                    logger.warning(
-                        "boost_id %s lab conflict: %s (%s) overridden by %s (%s)",
-                        boost,
-                        merged[boost][0],
-                        merged[boost][1],
-                        lab,
-                        src,
-                    )
-                merged[boost] = (lab, src)
+                for boost in _split_boost_cell(_normalize_id_cell(row["boost_id"])):
+                    if not lab:
+                        continue
+                    if boost in merged and merged[boost][0] != lab:
+                        logger.warning(
+                            "boost_id %s lab conflict: %s (%s) overridden by %s (%s)",
+                            boost,
+                            merged[boost][0],
+                            merged[boost][1],
+                            lab,
+                            src,
+                        )
+                    merged[boost] = (lab, src)
 
         rows = [
             {"boost_id": boost, "lab_id": lab, "_source": src}
@@ -254,6 +265,29 @@ class ID_COMPARISONS:
         if not df_cleaned.empty and {"lab_id", "boost_id"}.issubset(df_cleaned.columns):
             lab_boost_n = df_cleaned.groupby("lab_id")["boost_id"].nunique()
             multi_lab_ids = lab_boost_n[lab_boost_n > 1].index.tolist()
+            # Save can only split exactly one OBS (<8000) + one INT (>=8000) id per
+            # lab; anything else would abort the whole run, so drop it with a warning.
+            bad_lab_ids = []
+            for lab_id in multi_lab_ids:
+                cells = list(df_cleaned.loc[df_cleaned["lab_id"] == lab_id, "boost_id"])
+                ids = [int(b) for b in cells if str(b).isdigit()]
+                if (
+                    len(ids) != len(cells)
+                    or sum(b < 8000 for b in ids) != 1
+                    or sum(b >= 8000 for b in ids) != 1
+                ):
+                    bad_lab_ids.append(lab_id)
+            if bad_lab_ids:
+                logger.warning(
+                    "lab_id(s) shared by boost_ids that are not one OBS + one INT id; "
+                    "skipped: %s",
+                    "; ".join(
+                        f"{lab}={','.join(df_cleaned.loc[df_cleaned['lab_id'] == lab, 'boost_id'])}"
+                        for lab in bad_lab_ids
+                    ),
+                )
+                df_cleaned = df_cleaned[~df_cleaned["lab_id"].isin(bad_lab_ids)]
+                multi_lab_ids = [lab for lab in multi_lab_ids if lab not in bad_lab_ids]
             if multi_lab_ids:
                 logger.info(
                     "lab_id(s) with multiple boost_ids (dual enrollment): %s",
