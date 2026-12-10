@@ -1,5 +1,6 @@
 import importlib
 import json
+import os
 import runpy
 import sys
 import types
@@ -82,6 +83,102 @@ def test_pipeline_smoke_mocked_dependencies(tmp_path, monkeypatch):
     assert save_state["remove_calls"] == [
         [str(tmp_path / "int"), str(tmp_path / "obs")]
     ]
+
+
+def test_system_paths_rejects_unknown_system():
+    pipe_mod = importlib.import_module("act.utils.pipe")
+
+    with pytest.raises(ValueError, match="Unknown system: bogus"):
+        pipe_mod.Pipe.system_paths("bogus")
+
+
+def test_apply_ggir_filters_sets_environment_variables(monkeypatch):
+    pipe_mod = importlib.import_module("act.utils.pipe")
+    monkeypatch.delenv("GGIR_SUBJECTS", raising=False)
+    monkeypatch.delenv("GGIR_STUDY", raising=False)
+
+    pipe = pipe_mod.Pipe(
+        token="token",
+        daysago=1,
+        system="local",
+        subject_ids=["8001", "8002"],
+        study_filter="int",
+    )
+    pipe._apply_ggir_filters()
+
+    assert os.environ["GGIR_SUBJECTS"] == "8001,8002"
+    assert os.environ["GGIR_STUDY"] == "int"
+
+
+def test_apply_ggir_filters_ignores_invalid_study_filter(monkeypatch):
+    pipe_mod = importlib.import_module("act.utils.pipe")
+    monkeypatch.delenv("GGIR_SUBJECTS", raising=False)
+    monkeypatch.delenv("GGIR_STUDY", raising=False)
+
+    pipe = pipe_mod.Pipe(
+        token="token",
+        daysago=1,
+        system="local",
+        subject_ids=None,
+        study_filter="bogus",
+    )
+    pipe._apply_ggir_filters()
+
+    assert "GGIR_SUBJECTS" not in os.environ
+    assert "GGIR_STUDY" not in os.environ
+
+
+def test_pipeline_ggir_only_skips_save_and_runs_gg(tmp_path, monkeypatch):
+    gg_state = {"init_kwargs": None, "ran": False}
+
+    class FakeGG:
+        def __init__(self, **kwargs):
+            gg_state["init_kwargs"] = kwargs
+
+        def run_gg(self):
+            gg_state["ran"] = True
+
+    code_pkg = _ensure_package(monkeypatch, "code")
+    utils_pkg = _ensure_package(monkeypatch, "act.utils")
+    core_pkg = _ensure_package(monkeypatch, "act.core")
+
+    gg_mod = types.ModuleType("act.core.gg")
+    gg_mod.GG = FakeGG
+
+    core_pkg.gg = gg_mod
+    code_pkg.utils = utils_pkg
+    code_pkg.core = core_pkg
+
+    _install_module(monkeypatch, "act.core.gg", gg_mod)
+
+    pipe_mod = importlib.import_module("act.utils.pipe")
+    pipe_mod = importlib.reload(pipe_mod)
+    monkeypatch.chdir(tmp_path)
+    pipe_mod.Pipe._SYSTEM_PATHS["local"] = {
+        "INT_DIR": str(tmp_path / "int"),
+        "OBS_DIR": str(tmp_path / "obs"),
+        "RDSS_DIR": str(tmp_path / "rdss"),
+    }
+
+    pipe = pipe_mod.Pipe(
+        token="",
+        daysago=0,
+        system="local",
+        ggir_only=True,
+        subject_ids=["8001"],
+        study_filter="int",
+    )
+    result = pipe.run_pipe()
+
+    assert result is None
+    assert gg_state["ran"] is True
+    assert gg_state["init_kwargs"]["matched"] == {}
+    assert gg_state["init_kwargs"]["intdir"] == str(tmp_path / "int")
+    assert gg_state["init_kwargs"]["obsdir"] == str(tmp_path / "obs")
+    assert gg_state["init_kwargs"]["int_out_dir"] == str(tmp_path / "int")
+    assert gg_state["init_kwargs"]["obs_out_dir"] == str(tmp_path / "obs")
+    assert os.environ["GGIR_SUBJECTS"] == "8001"
+    assert os.environ["GGIR_STUDY"] == "int"
 
 
 def test_pipeline_manifest_only_skips_ggir(tmp_path, monkeypatch):

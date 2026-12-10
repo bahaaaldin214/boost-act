@@ -19,9 +19,15 @@ def test_acc_new_r_prefers_gt3x_over_csv():
     assert "return(csv[1])" in script
 
 
-def test_gg_command_uses_input_and_output_dirs(monkeypatch):
+def test_gg_command_uses_input_and_output_dirs(tmp_path, monkeypatch):
     commands = []
     qc_calls = []
+
+    intdir = tmp_path / "int study"
+    obsdir = tmp_path / "obs study"
+    outdir = tmp_path / "out study"
+    intdir.mkdir()
+    obsdir.mkdir()
 
     class FakeStdout:
         def __iter__(self):
@@ -31,7 +37,9 @@ def test_gg_command_uses_input_and_output_dirs(monkeypatch):
             return None
 
     class FakeProcess:
-        def __init__(self, command, shell, stdout, stderr, bufsize, universal_newlines):
+        def __init__(
+            self, command, shell, stdout, stderr, bufsize, universal_newlines, env=None
+        ):
             commands.append(command)
             self.stdout = FakeStdout()
             self.returncode = 0
@@ -55,15 +63,15 @@ def test_gg_command_uses_input_and_output_dirs(monkeypatch):
 
     runner = gg_mod.GG(
         matched={"8001": []},
-        intdir="/tmp/int study",
-        obsdir="/tmp/obs study",
+        intdir=str(intdir),
+        obsdir=str(obsdir),
         system="local",
-        output_dir="/tmp/out study",
+        output_dir=str(outdir),
     )
     runner.run_gg()
 
     assert commands == [
-        "Rscript act/core/acc_new.R --input_dir /tmp/int study/ --output_dir /tmp/out study/ --deriv_dir derivatives/GGIR-3.2.6/",
-        "Rscript act/core/acc_new.R --input_dir /tmp/obs study/ --output_dir /tmp/out study/ --deriv_dir derivatives/GGIR-3.2.6/",
+        f"Rscript act/core/acc_new.R --input_dir {intdir} --output_dir {outdir} --deriv_dir derivatives/GGIR-3.2.6/",
+        f"Rscript act/core/acc_new.R --input_dir {obsdir} --output_dir {outdir} --deriv_dir derivatives/GGIR-3.2.6/",
     ]
     assert qc_calls == [("int", "local"), "qc", ("obs", "local"), "qc"]
