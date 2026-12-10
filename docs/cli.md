@@ -289,6 +289,8 @@ Wrapper note:
 - `cron.sh` and `cron_local.sh` set up `LOG_FILE`, `BOOST_TOKEN`, `BOOST_SYSTEM`, and `DAYS_AGO` in the shell, then call the same CLI.
 - Those wrapper variables are **not** parser flags; they are shell-level conveniences around the CLI.
 
+Related tools: duplicate-session audit and quarantine planner (`python -m act.tools.audit_duplicates`, `python -m act.tools.plan_dup_cleanup`) are documented in [duplicate-sessions.md](duplicate-sessions.md).
+
 ## 8) Current Gotchas and Operator Notes
 
 ### `--daysago 0` is not “today only”

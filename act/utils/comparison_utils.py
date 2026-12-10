@@ -85,9 +85,16 @@ class ID_COMPARISONS:
         result = {}
 
         # Iterate over the rows in the cleaned RedCap report
+        seen_pairs = set()
         for _, row in report.iterrows():
             boost_id = str(row["boost_id"])
             lab_id = str(row["lab_id"])
+
+            # Several report rows for one (boost_id, lab_id) must not append the
+            # lab's files once per row.
+            if (boost_id, lab_id) in seen_pairs:
+                continue
+            seen_pairs.add((boost_id, lab_id))
 
             # Find matching files in the RDSS list
             rdss_matches = rdss[rdss["ID"] == lab_id]

@@ -1,6 +1,9 @@
 from act.utils.save import Save
 from act.core.gg import GG
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 
 
 class Pipe:
@@ -139,21 +142,30 @@ class Pipe:
             if self.reconcile_manifest_only:
                 return save_instance.reconcile_manifest()
 
-            matched = save_instance.save()
+            save_error = None
+            try:
+                matched = save_instance.save()
+            except Exception as exc:
+                # Keep the last good res/data.json, still run GGIR on what is
+                # already staged, then surface the failure so cron sees it.
+                logger.exception("save() failed; running GGIR with matched={}")
+                save_error = exc
+                matched = {}
 
-            import json
-            import pathlib
+            if save_error is None:
+                import json
+                import pathlib
 
-            pathlib.Path("res").mkdir(exist_ok=True)
-            with open("res/data.json", "w") as f:
-                json.dump(matched, f, indent=2)
+                pathlib.Path("res").mkdir(exist_ok=True)
+                with open("res/data.json", "w") as f:
+                    json.dump(matched, f, indent=2)
 
-            if not self.rebuild_manifest_only:
-                # Per-project output roots: an explicit --output-dir overrides both;
-                # otherwise each project uses its profile output dir.
-                int_out = self.output_dir or type(self).INT_OUT_DIR
-                obs_out = self.output_dir or type(self).OBS_OUT_DIR
-                self._apply_ggir_filters()
+            # Per-project output roots: an explicit --output-dir overrides both;
+            # otherwise each project uses its profile output dir.
+            int_out = self.output_dir or type(self).INT_OUT_DIR
+            obs_out = self.output_dir or type(self).OBS_OUT_DIR
+            self._apply_ggir_filters()
+            try:
                 GG(
                     matched=matched,
                     intdir=type(self).INT_DIR,
@@ -162,6 +174,13 @@ class Pipe:
                     int_out_dir=int_out,
                     obs_out_dir=obs_out,
                 ).run_gg()
+            except Exception:
+                if save_error is None:
+                    raise
+                logger.exception("GGIR also failed after save() failure")
+
+            if save_error is not None:
+                raise save_error
         finally:
             Save.remove_symlink_directories([type(self).INT_DIR, type(self).OBS_DIR])
 

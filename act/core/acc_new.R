@@ -1,6 +1,21 @@
 #!/usr/bin/env Rscript
 
-# Usage: Rscript act/core/acc_new.R --input_dir <bids-root> --output_dir <out-root> --deriv_dir derivatives/GGIR-3.2.6/
+# Usage: Rscript act/core/acc_new.R --input_dir <bids-root> --output_dir <out-root> --deriv_dir derivatives/GGIR-3.2.6/ [--force_rerun]
+#
+# Environment variables:
+#   GGIR_SUBJECTS      comma-separated subject ids (without "sub-") to process; default all
+#   GGIR_NCORES        number of parallel workers (default 3)
+#   GGIR_OVERWRITE     GGIR overwrite flag for sessions that ARE processed (default TRUE)
+#   GGIR_FORCE_RERUN   TRUE (or --force_rerun) = do not skip completed sessions (default FALSE)
+#   (also GGIR_LAYOUT, GGIR_SLEEP_LOG, GGIR_PREFER_RAW, GGIR_USE_SLEEP_LOG as before)
+#
+# Behaviour:
+#   - Stray files (._* files, flat accel/*.csv with no ses-* dir, anything under a
+#     "derivatives" path component) are skipped with a WARNING, never fatal.
+#   - Each file is processed in isolation (tryCatch); one failure does not stop the rest.
+#   - Sessions that already have part5_daysummary*.csv results at least as new as the
+#     input file are skipped unless GGIR_FORCE_RERUN / --force_rerun is set.
+#   - A summary is printed at the end; exit status is 1 if any file failed, else 0.
 library(optparse)
 library(GGIR)
 
@@ -8,7 +23,7 @@ resolve_session_context <- function(relative_file, input_dir) {
   parts <- strsplit(relative_file, "/", fixed = TRUE)[[1]]
   ses_idx <- which(grepl("^ses-", parts))
   if (length(ses_idx) == 0) {
-    stop("No ses-* directory in relative path: ", relative_file)
+    return(NULL)
   }
   ses_i <- ses_idx[length(ses_idx)]
   session_name <- parts[ses_i]
@@ -18,6 +33,62 @@ resolve_session_context <- function(relative_file, input_dir) {
     session_rel = session_rel,
     datafile = file.path(input_dir, relative_file)
   )
+}
+
+# Drop files that cannot be mapped to a session. Returns list(keep=, skipped_*=).
+filter_candidate_files <- function(relative_files) {
+  is_appledouble <- logical(length(relative_files))
+  in_derivatives <- logical(length(relative_files))
+  has_session <- logical(length(relative_files))
+  for (i in seq_along(relative_files)) {
+    parts <- strsplit(relative_files[i], "/", fixed = TRUE)[[1]]
+    dir_parts <- parts[-length(parts)]
+    is_appledouble[i] <- startsWith(parts[length(parts)], "._")
+    in_derivatives[i] <- any(dir_parts == "derivatives")
+    has_session[i] <- any(grepl("^ses-", dir_parts))
+  }
+  list(
+    keep = relative_files[!is_appledouble & !in_derivatives & has_session],
+    skipped_appledouble = relative_files[is_appledouble],
+    skipped_derivatives = relative_files[in_derivatives & !is_appledouble],
+    skipped_no_session = relative_files[!has_session & !is_appledouble & !in_derivatives]
+  )
+}
+
+report_skipped <- function(paths, reason) {
+  if (length(paths) == 0) return(invisible(NULL))
+  message("WARNING: skipping ", length(paths), " file(s) ", reason, ":")
+  for (path in paths) {
+    message("  ", path)
+  }
+  invisible(NULL)
+}
+
+# GGIR writes into file.path(outputdir, paste0("output_", studyname)) and its part 5
+# day summaries into the "results" subfolder of that. The exact nesting is INFERRED
+# from the GGIR conventions, not verified on disk, so results directly under
+# outputdir/results are accepted too. Complete = at least one part5_daysummary*.csv
+# whose newest mtime is >= the input file mtime (a re-staged newer file is reprocessed).
+session_completed <- function(outputdir, studyname, datafile) {
+  results_dirs <- c(
+    file.path(outputdir, paste0("output_", studyname), "results"),
+    file.path(outputdir, "results")
+  )
+  data_mtime <- file.mtime(datafile)
+  for (results_dir in results_dirs) {
+    if (!dir.exists(results_dir)) next
+    markers <- list.files(
+      results_dir,
+      pattern = "^part5_daysummary.*\\.csv$",
+      full.names = TRUE
+    )
+    if (length(markers) == 0) next
+    newest <- max(file.mtime(markers))
+    if (!is.na(newest) && !is.na(data_mtime) && newest >= data_mtime) {
+      return(TRUE)
+    }
+  }
+  FALSE
 }
 
 resolve_sleep_log <- function(input_dir, layout = "auto") {
@@ -75,7 +146,9 @@ main <- function() {
                 help = "Input layout: auto, boost, or extend", metavar = "character"),
     make_option(c("-s", "--sleep_log"), type = "character",
                 default = Sys.getenv("GGIR_SLEEP_LOG", ""),
-                help = "Optional explicit sleep log CSV path", metavar = "character")
+                help = "Optional explicit sleep log CSV path", metavar = "character"),
+    make_option(c("--force_rerun"), action = "store_true", default = FALSE,
+                help = "Reprocess sessions even if results already exist (or set GGIR_FORCE_RERUN=TRUE)")
   )
 
   opt_parser <- OptionParser(option_list = option_list)
@@ -99,7 +172,7 @@ main <- function() {
   OutputDirAbs <- normalizePath(OutputDir, winslash = "/", mustWork = FALSE)
 
   directories <- list.dirs(InputDirAbs, recursive = FALSE, full.names = TRUE)
-  subdirs <- directories[grepl("sub-", basename(directories), fixed = TRUE)]
+  subdirs <- directories[grepl("^sub-", basename(directories))]
 
   subjects_env <- Sys.getenv("GGIR_SUBJECTS", "")
   if (nzchar(subjects_env)) {
@@ -134,6 +207,15 @@ main <- function() {
     substring(GGIRfilesAbs, nchar(InputDirAbs) + 2),
     GGIRfilesAbs
   )
+
+  filtered <- filter_candidate_files(RelativeFiles)
+  report_skipped(filtered$skipped_appledouble, "that are macOS ._ metadata files")
+  report_skipped(filtered$skipped_derivatives, "under a derivatives directory")
+  report_skipped(filtered$skipped_no_session, "not under a ses-* directory")
+  RelativeFiles <- filtered$keep
+
+  force_rerun <- isTRUE(opt$force_rerun) ||
+    isTRUE(as.logical(Sys.getenv("GGIR_FORCE_RERUN", "FALSE")))
 
   layout <- opt$layout
   if (identical(layout, "auto")) {
@@ -188,6 +270,7 @@ main <- function() {
 
   for (relative_file in GGIRfiles) {
     ctx <- resolve_session_context(relative_file, InputDirAbs)
+    if (is.null(ctx)) next
     target_deriv <- session_output_dir(ctx$session_rel, ctx$session_name)
     if (!dir.exists(target_deriv)) {
       dir.create(target_deriv, recursive = TRUE)
@@ -195,61 +278,104 @@ main <- function() {
   }
 
   process_one <- function(r) {
-    ctx <- resolve_session_context(r, InputDirAbs)
-    datafile <- ctx$datafile
-    studyname <- ctx$session_name
-    outputdir <- session_output_dir(ctx$session_rel, ctx$session_name)
+    tryCatch({
+      ctx <- resolve_session_context(r, InputDirAbs)
+      if (is.null(ctx)) {
+        return(list(file = r, status = "failed", error = "no ses-* directory in path"))
+      }
+      datafile <- ctx$datafile
+      studyname <- ctx$session_name
+      outputdir <- session_output_dir(ctx$session_rel, ctx$session_name)
 
-    print(paste("Processing: ", r))
-    print(paste("datafile: ", datafile))
-    print(paste("outputdir: ", outputdir))
-    print(paste("studyname: ", studyname))
+      print(paste("Processing: ", r))
+      print(paste("datafile: ", datafile))
+      print(paste("outputdir: ", outputdir))
+      print(paste("studyname: ", studyname))
 
-    if (!file.exists(datafile)) {
-      print(paste("Error: datafile does not exist ->", datafile))
-      return(invisible(NULL))
-    }
+      if (!file.exists(datafile)) {
+        print(paste("Error: datafile does not exist ->", datafile))
+        return(list(file = r, status = "missing", error = "datafile does not exist"))
+      }
 
-    ggir_args <- list(
-      mode = 1:6,
-      datadir = datafile,
-      outputdir = outputdir,
-      studyname = studyname,
-      overwrite = isTRUE(as.logical(Sys.getenv("GGIR_OVERWRITE", "TRUE"))),
-      desiredtz = "America/Chicago",
-      print.filename = TRUE,
-      idloc = 6,
-      do.report = c(2, 4, 5, 6),
-      epochvalues2csv = TRUE,
-      acc.metric = "ENMO",
-      windowsizes = c(5, 900, 3600),
-      ignorenonwear = TRUE,
-      timewindow = c("WW", "MM", "OO"),
-      hrs.del.start = 4,
-      hrs.del.end = 3,
-      maxdur = 9,
-      threshold.lig = 44.8,
-      threshold.mod = 100.6,
-      threshold.vig = 428.8,
-      part6CR = TRUE,
-      visualreport = TRUE,
-      old_visualreport = FALSE
-    )
+      if (!force_rerun && session_completed(outputdir, studyname, datafile)) {
+        print(paste("Skipping (already complete):", r))
+        return(list(file = r, status = "skipped_complete", error = ""))
+      }
 
-    if (use_sleep_log && file.exists(SleepLog)) {
-      ggir_args$loglocation <- SleepLog
-      ggir_args$colid <- 1
-      ggir_args$coln1 <- 2
-      ggir_args$sleepwindowType <- "TimeInBed"
-      ggir_args$imputeTimegaps <- TRUE
-    }
+      ggir_args <- list(
+        mode = 1:6,
+        datadir = datafile,
+        outputdir = outputdir,
+        studyname = studyname,
+        overwrite = isTRUE(as.logical(Sys.getenv("GGIR_OVERWRITE", "TRUE"))),
+        desiredtz = "America/Chicago",
+        print.filename = TRUE,
+        idloc = 6,
+        do.report = c(2, 4, 5, 6),
+        epochvalues2csv = TRUE,
+        acc.metric = "ENMO",
+        windowsizes = c(5, 900, 3600),
+        ignorenonwear = TRUE,
+        timewindow = c("WW", "MM", "OO"),
+        hrs.del.start = 4,
+        hrs.del.end = 3,
+        maxdur = 9,
+        threshold.lig = 44.8,
+        threshold.mod = 100.6,
+        threshold.vig = 428.8,
+        part6CR = TRUE,
+        visualreport = TRUE,
+        old_visualreport = FALSE
+      )
 
-    try(do.call(GGIR, ggir_args))
+      if (use_sleep_log && file.exists(SleepLog)) {
+        ggir_args$loglocation <- SleepLog
+        ggir_args$colid <- 1
+        ggir_args$coln1 <- 2
+        ggir_args$sleepwindowType <- "TimeInBed"
+        ggir_args$imputeTimegaps <- TRUE
+      }
+
+      do.call(GGIR, ggir_args)
+      list(file = r, status = "ok", error = "")
+    }, error = function(e) {
+      msg <- conditionMessage(e)
+      print(paste("FAILED:", r, "->", msg))
+      list(file = r, status = "failed", error = msg)
+    })
   }
 
   ncores <- as.integer(Sys.getenv("GGIR_NCORES", "3"))
   if (is.na(ncores) || ncores < 1) ncores <- 1L
-  parallel::mclapply(GGIRfiles, process_one, mc.cores = ncores)
+  raw_results <- parallel::mclapply(GGIRfiles, process_one, mc.cores = ncores)
+
+  # Normalise: crashed workers come back as "try-error" (or NULL) instead of a list.
+  results <- lapply(seq_along(GGIRfiles), function(i) {
+    res <- raw_results[[i]]
+    if (is.list(res) && !is.null(res$status)) {
+      return(res)
+    }
+    err <- if (inherits(res, "try-error")) as.character(res) else "worker returned no result"
+    list(file = GGIRfiles[i], status = "failed", error = trimws(err))
+  })
+  statuses <- vapply(results, function(x) as.character(x$status), character(1))
+
+  cat("\n==== GGIR run summary ====\n")
+  for (st in c("ok", "skipped_complete", "failed", "missing")) {
+    cat(sprintf("%s: %d\n", st, sum(statuses == st)))
+  }
+  cat(sprintf("Skipped as already complete: %d session(s)\n", sum(statuses == "skipped_complete")))
+  failed <- results[statuses == "failed"]
+  if (length(failed) > 0) {
+    cat("Failed files:\n")
+    for (res in failed) {
+      cat(sprintf("  %s : %s\n", res$file, res$error))
+    }
+  }
+  if (length(failed) > 0 && !interactive()) {
+    quit(save = "no", status = 1)
+  }
+  invisible(results)
 }
 
 if (!interactive()) {

@@ -8,6 +8,7 @@ import shutil
 import tempfile
 from datetime import date, datetime
 from act.utils.comparison_utils import ID_COMPARISONS
+from act.utils.fingerprint import FINGERPRINT_ALGO, file_fingerprint, fingerprints_match
 
 
 class Save:
@@ -17,6 +18,10 @@ class Save:
     # cell (e.g. "7178, 8066"). Historically these keys were silently dropped.
     # Expand them into the duplicates path instead.
     _COMBINED_BOOST_RE = re.compile(r"^(\d+)\s*,\s*(\d+)$")
+
+    # Edge size (bytes) hashed at the head and tail of a file for the
+    # duplicate-content guard; tests shrink this to use tiny files.
+    FINGERPRINT_EDGE_BYTES = 2 * 1024 * 1024
 
     def __init__(
         self,
@@ -159,7 +164,13 @@ class Save:
         matches = self._filter_matches(matches)
 
         for subject_id, records in matches.items():
-            self._process_subject_transaction(subject_id, records)
+            try:
+                self._process_subject_transaction(subject_id, records)
+            except Exception:
+                self.logger.exception(
+                    "subject_failed subject=%s; continuing with next subject",
+                    subject_id,
+                )
 
         persisted_manifest = self._save_manifest(self.manifest_path)
         return self._prepare_for_json(persisted_manifest)
@@ -557,6 +568,133 @@ class Save:
                 digest.update(chunk)
         return digest.hexdigest()
 
+    def _file_fingerprint(self, path):
+        return file_fingerprint(path, edge_bytes=self.FINGERPRINT_EDGE_BYTES)
+
+    def _record_fingerprint(self, record):
+        """Fingerprint of a manifest record's staged file, cached on the record.
+
+        Returns None when the staged file is missing. A cached value is reused
+        only while its size still matches the file on disk.
+        """
+        path = record.get("file_path")
+        if not path or not os.path.isfile(path):
+            return None
+        cached = record.get("fingerprint")
+        size = os.path.getsize(path)
+        if (
+            isinstance(cached, dict)
+            and cached.get("size") == size
+            and cached.get("algo") == FINGERPRINT_ALGO
+            and cached.get("head_tail_sha256")
+        ):
+            return cached
+        fingerprint = self._file_fingerprint(path)
+        record["fingerprint"] = fingerprint
+        return fingerprint
+
+    def _source_fingerprint(self, source_path):
+        """Fingerprint an RDSS source, memoised per (path, size, mtime)."""
+        stat = os.stat(source_path)
+        cache = self.__dict__.setdefault("_source_fp_cache", {})
+        key = (source_path, stat.st_size, stat.st_mtime_ns)
+        if key not in cache:
+            cache[key] = self._file_fingerprint(source_path)
+        return cache[key]
+
+    def _find_content_match(self, subject_key, existing_records, fingerprint, accepted):
+        """Describe what already holds this content for the subject, or None."""
+        known_paths = set()
+        for record in existing_records:
+            if not isinstance(record, dict):
+                continue
+            path = record.get("file_path")
+            if path:
+                known_paths.add(os.path.abspath(path))
+            if fingerprints_match(fingerprint, self._record_fingerprint(record)):
+                return f"manifest:{path}"
+
+        for label, other in accepted:
+            if fingerprints_match(fingerprint, other):
+                return f"incoming:{label}"
+
+        # Files on disk that the manifest does not know about. Size is checked
+        # first so only plausible candidates are read.
+        for study in ("int", "obs"):
+            accel_dir = os.path.join(
+                self._subject_study_root(study), f"sub-{subject_key}", "accel"
+            )
+            if not os.path.isdir(accel_dir):
+                continue
+            for session in sorted(os.listdir(accel_dir)):
+                if not session.startswith("ses-"):
+                    continue
+                session_dir = os.path.join(accel_dir, session)
+                if not os.path.isdir(session_dir):
+                    continue
+                for name in sorted(os.listdir(session_dir)):
+                    path = os.path.join(session_dir, name)
+                    if (
+                        not name.lower().endswith(".csv")
+                        or os.path.abspath(path) in known_paths
+                        or not os.path.isfile(path)
+                        or os.path.getsize(path) != fingerprint["size"]
+                    ):
+                        continue
+                    if fingerprints_match(fingerprint, self._file_fingerprint(path)):
+                        return f"disk:{path}"
+        return None
+
+    def _drop_duplicate_content(self, subject_id, incoming_records):
+        """Remove new incoming records whose content is already staged.
+
+        Applied before runs/sessions are assigned so a refused record never
+        consumes a session number. Records already in the manifest (same
+        labID/date/filename) pass through untouched. Accepted new records get
+        their source fingerprint stored under ``record["fingerprint"]``.
+        """
+        subject_key = str(subject_id)
+        rdss_dir = getattr(self, "RDSS_DIR", None)
+        if not rdss_dir:
+            return list(incoming_records or [])
+        existing_records = self.manifest.get(subject_key, [])
+        existing_keys = {
+            self._record_identity_key(r) for r in existing_records if isinstance(r, dict)
+        }
+        kept = []
+        accepted = []
+        accepted_keys = set()
+        for record in incoming_records or []:
+            if not isinstance(record, dict):
+                kept.append(record)
+                continue
+            key = self._record_identity_key(record)
+            filename = record.get("filename")
+            if key in existing_keys or key in accepted_keys or not filename:
+                kept.append(record)
+                continue
+            source_path = os.path.join(rdss_dir, filename)
+            if not os.path.isfile(source_path):
+                kept.append(record)
+                continue
+            fingerprint = self._source_fingerprint(source_path)
+            match = self._find_content_match(
+                subject_key, existing_records, fingerprint, accepted
+            )
+            if match:
+                self.logger.warning(
+                    "skip_duplicate_content subject=%s filename=%s matches=%s",
+                    subject_key,
+                    filename,
+                    match,
+                )
+                continue
+            record["fingerprint"] = fingerprint
+            accepted.append((filename, fingerprint))
+            accepted_keys.add(key)
+            kept.append(record)
+        return kept
+
     def _compare_file_identity(self, source_path, destination_path):
         source_size = self._file_size(source_path)
         destination_size = self._file_size(destination_path)
@@ -901,6 +1039,15 @@ class Save:
             return "int"
         return "obs"
 
+    def _copy_file_tolerant(self, source_path, destination_path, context=""):
+        """copyfile + best-effort copystat. NFS/LSS often refuses chmod/utime
+        (EPERM) after the data is written; that must not fail the copy."""
+        shutil.copyfile(source_path, destination_path)
+        try:
+            shutil.copystat(source_path, destination_path)
+        except OSError as exc:
+            self.logger.warning("copystat_skipped %s error=%s", context, exc)
+
     def _copy_subject_record(self, record):
         source_path = os.path.join(self.RDSS_DIR, record["filename"])
         destination_path = record["file_path"]
@@ -930,7 +1077,7 @@ class Save:
                 self._refresh_subject_symlinks(destination_path)
             return None
 
-        shutil.copy2(source_path, destination_path)
+        self._copy_file_tolerant(source_path, destination_path, log_context)
         self.logger.info("copied %s", log_context)
         if self.symlink:
             self._refresh_subject_symlinks(destination_path)
@@ -963,6 +1110,7 @@ class Save:
     def _process_subject_transaction(self, subject_id, incoming_records):
         subject_key = str(subject_id)
         incoming_records = incoming_records or []
+        incoming_records = self._drop_duplicate_content(subject_key, incoming_records)
         existing_records = [dict(record) for record in self.manifest.get(subject_key, [])]
         merged_records = self._reindex_subject_records(existing_records, incoming_records)
 
@@ -1393,7 +1541,7 @@ class Save:
 
             if os.path.exists(link_path):
                 os.unlink(link_path)
-            shutil.copy2(src, link_path)
+            self._copy_file_tolerant(src, link_path, f"link_copy source={src} destination={link_path}")
 
     def _determine_run(self, matches):
         """
@@ -1410,64 +1558,74 @@ class Save:
         Returns:
             dict: Updated matches dictionary with the 'run' key added to each entry.
         """
-        for boost_id, incoming_records in matches.items():
-            subject_id = str(boost_id)
-            existing_records = self.manifest.get(subject_id, [])
-            merged_records = self._reindex_subject_records(
-                existing_records=existing_records,
-                incoming_records=incoming_records,
-            )
-
-            if self._detect_same_date_conflict(merged_records):
-                self.logger.warning(
-                    "skip_tie_date subject=%s",
-                    subject_id,
+        for boost_id, incoming_records in list(matches.items()):
+            try:
+                matches[boost_id] = self._determine_subject_run(
+                    boost_id, incoming_records
                 )
-                matches[boost_id] = []
-                continue
-
-            merged_records.sort(key=self._subject_sort_key)
-            run_lookup = {}
-            for idx, record in enumerate(merged_records, start=1):
-                record["run"] = idx
-                dedupe_key = (
-                    str(record.get("labID", "")),
-                    self._normalize_record_date_value(record.get("date")),
-                    str(record.get("filename", "")),
+            except Exception:
+                self.logger.exception(
+                    "subject_failed subject=%s step=determine_run; dropping subject",
+                    boost_id,
                 )
-                run_lookup[dedupe_key] = idx
-
-            reconciled_records = []
-            seen_incoming_keys = set()
-            for record in incoming_records:
-                if not isinstance(record, dict):
-                    continue
-
-                reconciled = dict(record)
-                reconciled["date"] = self._normalize_record_date_value(
-                    reconciled.get("date")
-                )
-                dedupe_key = (
-                    str(reconciled.get("labID", "")),
-                    reconciled.get("date"),
-                    str(reconciled.get("filename", "")),
-                )
-
-                if dedupe_key in seen_incoming_keys:
-                    continue
-                seen_incoming_keys.add(dedupe_key)
-
-                assigned_run = run_lookup.get(dedupe_key)
-                if assigned_run is None:
-                    continue
-
-                reconciled["run"] = assigned_run
-                reconciled_records.append(reconciled)
-
-            reconciled_records.sort(key=self._subject_sort_key)
-            matches[boost_id] = reconciled_records
+                matches.pop(boost_id, None)
 
         return matches
+
+    def _determine_subject_run(self, boost_id, incoming_records):
+        """Run numbers for one subject's incoming records (content-deduped first)."""
+        subject_id = str(boost_id)
+        incoming_records = self._drop_duplicate_content(subject_id, incoming_records)
+        existing_records = self.manifest.get(subject_id, [])
+        merged_records = self._reindex_subject_records(
+            existing_records=existing_records,
+            incoming_records=incoming_records,
+        )
+
+        if self._detect_same_date_conflict(merged_records):
+            self.logger.warning("skip_tie_date subject=%s", subject_id)
+            return []
+
+        merged_records.sort(key=self._subject_sort_key)
+        run_lookup = {}
+        for idx, record in enumerate(merged_records, start=1):
+            record["run"] = idx
+            dedupe_key = (
+                str(record.get("labID", "")),
+                self._normalize_record_date_value(record.get("date")),
+                str(record.get("filename", "")),
+            )
+            run_lookup[dedupe_key] = idx
+
+        reconciled_records = []
+        seen_incoming_keys = set()
+        for record in incoming_records:
+            if not isinstance(record, dict):
+                continue
+
+            reconciled = dict(record)
+            reconciled["date"] = self._normalize_record_date_value(
+                reconciled.get("date")
+            )
+            dedupe_key = (
+                str(reconciled.get("labID", "")),
+                reconciled.get("date"),
+                str(reconciled.get("filename", "")),
+            )
+
+            if dedupe_key in seen_incoming_keys:
+                continue
+            seen_incoming_keys.add(dedupe_key)
+
+            assigned_run = run_lookup.get(dedupe_key)
+            if assigned_run is None:
+                continue
+
+            reconciled["run"] = assigned_run
+            reconciled_records.append(reconciled)
+
+        reconciled_records.sort(key=self._subject_sort_key)
+        return reconciled_records
 
     # make sure this pushes??
     def _determine_study(self, matches):
@@ -1485,12 +1643,18 @@ class Save:
         Returns:
             dict: Updated matches dictionary with the 'study' key added to each entry.
         """
-        for boost_id, match_list in matches.items():
+        for boost_id, match_list in list(matches.items()):
             # Ensure boost_id is an integer for comparison
             try:
                 boost_id_int = int(boost_id)
-            except ValueError:
-                raise ValueError(f"Invalid boost_id format: {boost_id}")
+            except (TypeError, ValueError):
+                self.logger.error(
+                    "subject_failed subject=%s step=determine_study "
+                    "reason=invalid boost_id; dropping subject",
+                    boost_id,
+                )
+                matches.pop(boost_id, None)
+                continue
 
             # Determine the study type based on the boost_id
             if 6000 < boost_id_int < 8000:
@@ -1540,7 +1704,7 @@ class Save:
                     # Append file path to record
                     record["file_path"] = file_path
 
-            except TypeError as e:
+            except (TypeError, KeyError, AttributeError) as e:
                 self.logger.warning("Skipping subject %s due to error: %s", subject_id, e)
                 continue  # Skip this subject and move to the next one
 
@@ -1615,8 +1779,8 @@ class Save:
         4. Merge these processed duplicate entries into the main matches dictionary. Each entry
             is stored under the key equal to its subject_id.
 
-        If an expected observational (<8000) or interventional (>=8000) ID is missing for a group,
-        an error is raised and processing is stopped.
+        A group that is not exactly one OBS id plus one INT id (or has an unparseable
+        boost_id) is skipped with a ``skip_dup_group`` warning; other groups still merge.
 
         Args:
             duplicates (list): A list of dictionaries with keys 'lab_id', 'boost_id', 'filenames', and 'dates'
@@ -1633,29 +1797,33 @@ class Save:
 
         # Process each group.
         for lab_id, dup_list in grouped.items():
-            # Identify the observational and interventional entries.
-            obs_entry = None
-            int_entry = None
+            # Exactly one OBS (<8000) and one INT (>=8000) id is required;
+            # anything else is skipped so one bad group cannot abort the run.
+            obs_entries = []
+            int_entries = []
+            unparseable = False
             for entry in dup_list:
                 try:
                     boost_val = int(entry["boost_id"])
-                except ValueError:
-                    raise ValueError(
-                        f"Invalid boost_id in duplicates for lab_id {lab_id}: {entry['boost_id']}"
-                    )
-                if boost_val < 8000:
-                    obs_entry = entry
-                elif boost_val >= 8000:
-                    int_entry = entry
+                except (TypeError, ValueError, KeyError):
+                    unparseable = True
+                    break
+                (obs_entries if boost_val < 8000 else int_entries).append(entry)
 
-            if obs_entry is None:
-                raise ValueError(
-                    f"Missing observational study ID (boost_id < 8000) for lab_id {lab_id}."
+            if unparseable or len(obs_entries) != 1 or len(int_entries) != 1:
+                reason = (
+                    "unparseable_boost_id"
+                    if unparseable
+                    else "expected_one_obs_and_one_int"
                 )
-            if int_entry is None:
-                raise ValueError(
-                    f"Missing interventional study ID (boost_id >= 8000) for lab_id {lab_id}."
+                self.logger.warning(
+                    "skip_dup_group lab_id=%s reason=%s boost_ids=%s",
+                    lab_id,
+                    reason,
+                    [e.get("boost_id") for e in dup_list],
                 )
+                continue
+            obs_entry, int_entry = obs_entries[0], int_entries[0]
 
             # Combine filenames and dates from both entries.
             combined = []
