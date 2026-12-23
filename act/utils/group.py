@@ -1,9 +1,13 @@
 import os
-import glob
 import pandas as pd
 import plotly.graph_objects as go
 import logging
 from act.utils.pipe import Pipe
+from act.utils.results import (
+    find_old_combined_results,
+    find_session_results,
+    session_dirs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,37 +68,47 @@ class Group:
             logger.warning(f"Error reading file {file_path}: {e}")
             return None
 
+    def _subject_dirs(self):
+        """Yield (subject, folder) from every results root that exists."""
+        for base_dir in self.paths:
+            if not os.path.isdir(base_dir):
+                logger.warning("Group plots: results folder not found: %s", base_dir)
+                continue
+            for entry in sorted(os.listdir(base_dir)):
+                if entry.startswith("sub-"):
+                    yield entry, os.path.join(base_dir, entry)
+
+    def _session_values(self, subject_dir):
+        """Return the parsed person summary of every session with results."""
+        rows = []
+        for session_dir in session_dirs(subject_dir):
+            found = find_session_results(session_dir)
+            if found is None:
+                logger.debug("Group plots: no results for %s", session_dir)
+                continue
+            values = self._parse_person_file(found.person)
+            if values:
+                values["Session"] = found.session
+                rows.append(values)
+        return rows
+
     def plot_person(self):
+        """One bar per participant: the average over their sessions."""
         durations = []
 
-        for base_dir in self.paths:
-            for entry in sorted(os.listdir(base_dir)):
-                if not entry.startswith("sub-"):
+        for entry, subject_dir in self._subject_dirs():
+            rows = self._session_values(subject_dir)
+            if rows:
+                frame = pd.DataFrame(rows)
+                values = frame[["Sleep", "Inactivity", "Light", "MVPA"]].mean().to_dict()
+            else:
+                person_file, _ = find_old_combined_results(subject_dir)
+                values = self._parse_person_file(person_file) if person_file else None
+                if not values:
                     continue
-
-                results_dir = os.path.join(
-                    base_dir, entry, "accel", "output_accel", "results"
-                )
-                if not os.path.isdir(results_dir):
-                    logger.debug(
-                        "Results directory missing for %s: %s", entry, results_dir
-                    )
-                    continue
-                pattern = os.path.join(results_dir, "part5_personsummary_MM*.csv")
-                matches = glob.glob(pattern)
-                if not matches:
-                    logger.debug(
-                        f"No matching files in {results_dir}, skipping {entry}"
-                    )
-                    continue
-
-                for person_file in matches:
-                    values = self._parse_person_file(person_file)
-                    if not values:
-                        continue
-
-                    values["Subject"] = entry
-                    durations.append(values)
+                logger.warning("Group plots: using OLD combined results for %s", entry)
+            values["Subject"] = entry
+            durations.append(values)
 
         df_all = pd.DataFrame(durations)
         if not df_all.empty and "Subject" in df_all.columns:
@@ -112,51 +126,13 @@ class Group:
         )
 
     def plot_session(self):
+        """One plot per session number, one bar per participant."""
         durations = []
 
-        for base_dir in self.paths:
-            for entry in sorted(os.listdir(base_dir)):
-                if not entry.startswith("sub-"):
-                    continue
-
-                subject_path = os.path.join(base_dir, entry, "accel")
-                if not os.path.isdir(subject_path):
-                    continue
-
-                for session_folder in sorted(os.listdir(subject_path)):
-                    if not session_folder.startswith("ses"):
-                        continue
-
-                    results_dir = os.path.join(
-                        subject_path,
-                        session_folder,
-                        f"output_{session_folder}",
-                        "results",
-                    )
-                    if not os.path.isdir(results_dir):
-                        logger.debug(
-                            "Results directory missing for %s/%s: %s",
-                            entry,
-                            session_folder,
-                            results_dir,
-                        )
-                        continue
-                    pattern = os.path.join(results_dir, "part5_personsummary_MM*.csv")
-                    matches = glob.glob(pattern)
-                    if not matches:
-                        logger.debug(
-                            f"No matching files in {results_dir}, skipping {entry}/{session_folder}"
-                        )
-                        continue
-
-                    for person_file in matches:
-                        values = self._parse_person_file(person_file)
-                        if not values:
-                            continue
-
-                        values["Subject"] = entry
-                        values["Session"] = session_folder
-                        durations.append(values)
+        for entry, subject_dir in self._subject_dirs():
+            for values in self._session_values(subject_dir):
+                values["Subject"] = entry
+                durations.append(values)
 
         df_all = pd.DataFrame(durations)
         if not df_all.empty and {"Subject", "Session"}.issubset(df_all.columns):
@@ -165,7 +141,11 @@ class Group:
             )
             df_all = df_all.sort_values(["Session", "Subject"]).reset_index(drop=True)
         else:
-            logger.warning("No valid data found — skipping Subject/Session filtering.")
+            logger.error(
+                "GROUP PLOTS FOUND NO SESSION RESULTS under %s; no session plots written",
+                ", ".join(self.paths),
+            )
+            return
 
         for session, group_df in df_all.groupby("Session"):
             self._plot_stacked_bar(

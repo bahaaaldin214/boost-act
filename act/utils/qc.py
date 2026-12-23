@@ -1,8 +1,15 @@
+import logging
 import os
-import glob
 import pandas as pd
 from act.utils.pipe import Pipe
 from act.utils.plots import ACT_PLOTS, create_json
+from act.utils.results import (
+    find_old_combined_results,
+    find_session_results,
+    session_dirs,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class QC:
@@ -44,7 +51,7 @@ class QC:
         # Path to the master CSV that accumulates QC errors/warnings
         self.csv_path = "./act/logs/GGIR_QC_errs.csv"
 
-    def qc(self) -> None:
+    def qc(self) -> int:
         """
         Loop through each subject under self.base_dir, locate the three QC files
         (QC report, person summary, day summary), extract metrics, and run all
@@ -57,123 +64,93 @@ class QC:
           - Valid days
           - Cleaning code
 
+        A session that cannot be read is logged and counted, and does not stop
+        the others.
+
         Returns:
         --------
-        None
+        int : number of sessions that were actually checked
         """
+        checked, no_results, unreadable, from_old = 0, 0, 0, 0
+
         # Ensure base directory exists
         if not os.path.isdir(self.base_dir):
             raise FileNotFoundError(f"Base directory not found: {self.base_dir}")
 
         # Iterate over all subject directories in base_dir
-        for entry in os.listdir(self.base_dir):
+        for entry in sorted(os.listdir(self.base_dir)):
             sub_path = os.path.join(self.base_dir, entry)
             if not os.path.isdir(sub_path) or not entry.startswith("sub-"):
                 continue
 
-            accel_dir = os.path.join(sub_path, "accel")
-            if not os.path.isdir(accel_dir):
-                continue
-
-            # Track per-session MM summary files in case aggregated outputs are missing
+            # Per-session MM summary files, used for the summary plots below
             session_records = []
 
-            # Iterate over session folders inside the accel directory
-            for session_folder in os.listdir(accel_dir):
-                if not session_folder.startswith("ses"):
+            for ses_path in session_dirs(sub_path):
+                found = find_session_results(ses_path)
+                if found is None or not found.day or not found.quality:
+                    logger.warning("QC: no complete GGIR results for %s", ses_path)
+                    no_results += 1
                     continue
 
-                ses_path = os.path.join(accel_dir, session_folder)
-                if not os.path.isdir(ses_path):
-                    continue
-
-                # Now construct path to results
-                results_dir = os.path.join(
-                    ses_path, f"output_{session_folder}", "results"
-                )  # new design needs to use output_{session_folder} instead of output_accel
-                if not os.path.isdir(results_dir):
-                    continue
-
-                # 1. QC report is still fixed
-                qc_file = os.path.join(results_dir, "QC", "data_quality_report.csv")
-                if not os.path.isfile(qc_file):
-                    continue
-
-                # 2. Locate the person summary using glob for MM
-                person_matches = glob.glob(
-                    os.path.join(results_dir, "part5_personsummary_MM*.csv")
-                )
-                if not person_matches:
-                    continue
-                person_file = person_matches[0]
-
-                # 3. Locate the day summary using glob for MM
-                day_matches = glob.glob(
-                    os.path.join(results_dir, "part5_daysummary_MM*.csv")
-                )
-                if not day_matches:
-                    continue
-                day_file = day_matches[0]
-
-                # Extract subject/session and metrics
-                dfs = [qc_file, person_file, day_file]
-                metrics, sub, ses = self.extract_metrics(dfs)
-                cal_err, h_considered, valid_days, clean_code_series, calendar_date = (
-                    metrics
-                )
-
-                # Run QC checks
-                self.cal_error_check(cal_err, sub, ses)
-                self.h_considered_check(h_considered, sub, ses)
-                self.valid_days_check(sub, ses)
-                self.cleaning_code_check(clean_code_series, calendar_date, sub, ses)
-
-                # Store session-level MM files for fallback plotting
-                session_records.append(
-                    {
-                        "sub": sub,
-                        "ses": ses,
-                        "person": person_file,
-                        "day": day_file,
-                    }
-                )
-
-                # Clean up
                 try:
-                    del metrics, cal_err, h_considered, valid_days, clean_code_series
-                    del dfs, person_file, day_file, qc_file
-                except UnboundLocalError:
-                    pass
+                    # Extract subject/session and metrics
+                    metrics, sub, ses = self.extract_metrics(
+                        [found.quality, found.person, found.day]
+                    )
+                    cal_err, h_considered, _, clean_code_series, calendar_date = metrics
 
-            # After per‐session QC, make summary plots using the MM files
-            all_ses_dir = os.path.join(sub_path, "accel", "output_accel", "results")
-            agg_person = glob.glob(
-                os.path.join(all_ses_dir, "part5_personsummary_MM*.csv")
-            )
-            agg_day = glob.glob(os.path.join(all_ses_dir, "part5_daysummary_MM*.csv"))
+                    # Run QC checks
+                    self.cal_error_check(cal_err, sub, ses)
+                    self.h_considered_check(h_considered, sub, ses)
+                    self.valid_days_check(sub, ses)
+                    self.cleaning_code_check(clean_code_series, calendar_date, sub, ses)
+                except Exception:
+                    logger.exception("QC: could not check %s", found.results_dir)
+                    unreadable += 1
+                    continue
 
-            if agg_person and agg_day:
-                person = sorted(agg_person)[0]
-                day = sorted(agg_day)[0]
-                plot_sub = entry
-                plot_ses = "ses-agg"
-            elif session_records:
+                checked += 1
+                from_old += found.old_location
+                session_records.append(
+                    {"sub": sub, "ses": ses, "person": found.person, "day": found.day}
+                )
+
+            # After per-session QC, make summary plots using the MM files. The
+            # old all-sessions folder is only used when no session has results.
+            if session_records:
                 record = session_records[0]
-                person = record["person"]
-                day = record["day"]
-                plot_sub = record["sub"]
-                plot_ses = record["ses"]
+                person, day = record["person"], record["day"]
+                plot_sub, plot_ses = record["sub"], record["ses"]
             else:
-                print(f"No person/day summary found for {sub_path}")
-                continue
+                person, day = find_old_combined_results(sub_path)
+                if not person or not day:
+                    logger.warning("QC: no person/day summary found for %s", sub_path)
+                    continue
+                logger.warning("QC: plotting OLD combined results for %s", sub_path)
+                plot_sub, plot_ses = entry, "ses-agg"
 
-            plotter = ACT_PLOTS(plot_sub, plot_ses, person=person, day=day)
-            plotter.summary_plot()
-            plotter.day_plots()
+            try:
+                plotter = ACT_PLOTS(plot_sub, plot_ses, person=person, day=day)
+                plotter.summary_plot()
+                plotter.day_plots()
+            except Exception:
+                logger.exception("QC: could not plot %s", sub_path)
+
+        logger.info(
+            "QC summary for %s: checked=%d no_results=%d unreadable=%d from_old_location=%d",
+            self.base_dir,
+            checked,
+            no_results,
+            unreadable,
+            from_old,
+        )
+        if checked == 0:
+            logger.error("QC READ NOTHING under %s", self.base_dir)
 
         # create the json file used in the application
         create_json("plots")
-        # End of qc loop
+        return checked
 
     def extract_metrics(self, dfs: list) -> tuple:
         """
@@ -302,7 +279,9 @@ class QC:
 
         # Load existing master CSV if it exists; otherwise create a fresh DataFrame
         if os.path.exists(self.csv_path):
-            master_df = pd.read_csv(self.csv_path)
+            # As text: a column that is still blank would otherwise load as
+            # numbers, and pandas 3 then refuses to store a message in it.
+            master_df = pd.read_csv(self.csv_path, dtype=str)
         else:
             cols = ["Subject", "Session"] + list(name_map.values())
             master_df = pd.DataFrame(columns=cols)

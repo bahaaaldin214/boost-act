@@ -133,9 +133,13 @@ class GG:
                 if run_qc:
                     logger.info("Starting QC pipeline for %s project.", project_type)
                     qc_runner = QC(project_type, system=self.system)
-                    qc_runner.qc()
+                    checked = qc_runner.qc()
                     logger.info("QC pipeline finished for %s project.", project_type)
-                    details = "GGIR and QC complete"
+                    if checked:
+                        details = f"GGIR complete, QC checked {checked} session(s)"
+                    else:
+                        status = "NO QC"
+                        details = "GGIR complete, but QC found no results to check"
                 else:
                     logger.info(
                         "Skipping BOOST QC plots for %s profile (EXTEND layout).",
