@@ -1,6 +1,9 @@
 from act.utils.save import Save
 from act.core.gg import GG
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 
 
 class Pipe:
@@ -115,17 +118,29 @@ class Pipe:
             ).run_gg()
             return None
 
-        save_instance = Save(
-            intdir=type(self).INT_DIR,
-            obsdir=type(self).OBS_DIR,
-            rdssdir=type(self).RDSS_DIR,
-            token=self.token,
-            daysago=self.daysago,
-            symlink=False,
-            subject_ids=self.subject_ids,
-            study_filter=self.study_filter,
-            targeting_token=self.targeting_token,
-        )
+        # A staging failure must not block GGIR for sessions that are already
+        # staged: log it, run GGIR, then raise it so the run still ends as
+        # failed. Building Save already reads REDCap and RDSS, and exits
+        # (SystemExit) when REDCap returns nothing, so it is covered too.
+        # Manifest-only modes never run GGIR; there the error is raised as is.
+        save_instance = None
+        save_error = None
+        try:
+            save_instance = Save(
+                intdir=type(self).INT_DIR,
+                obsdir=type(self).OBS_DIR,
+                rdssdir=type(self).RDSS_DIR,
+                token=self.token,
+                daysago=self.daysago,
+                symlink=False,
+                subject_ids=self.subject_ids,
+                study_filter=self.study_filter,
+                targeting_token=self.targeting_token,
+            )
+        except (Exception, SystemExit) as exc:
+            if self.rebuild_manifest_only or self.reconcile_manifest_only:
+                raise
+            save_error = exc
 
         try:
             if self.rebuild_manifest_only:
@@ -139,21 +154,34 @@ class Pipe:
             if self.reconcile_manifest_only:
                 return save_instance.reconcile_manifest()
 
-            matched = save_instance.save()
+            matched = {}
+            if save_error is None:
+                try:
+                    matched = save_instance.save()
+                except (Exception, SystemExit) as exc:
+                    save_error = exc
 
-            import json
-            import pathlib
+            if save_error is not None:
+                # res/data.json keeps its last good content.
+                logger.error(
+                    "Staging failed; running GGIR on already staged files, "
+                    "then reporting the staging error",
+                    exc_info=save_error,
+                )
+            else:
+                import json
+                import pathlib
 
-            pathlib.Path("res").mkdir(exist_ok=True)
-            with open("res/data.json", "w") as f:
-                json.dump(matched, f, indent=2)
+                pathlib.Path("res").mkdir(exist_ok=True)
+                with open("res/data.json", "w") as f:
+                    json.dump(matched, f, indent=2)
 
-            if not self.rebuild_manifest_only:
-                # Per-project output roots: an explicit --output-dir overrides both;
-                # otherwise each project uses its profile output dir.
-                int_out = self.output_dir or type(self).INT_OUT_DIR
-                obs_out = self.output_dir or type(self).OBS_OUT_DIR
-                self._apply_ggir_filters()
+            # Per-project output roots: an explicit --output-dir overrides both;
+            # otherwise each project uses its profile output dir.
+            int_out = self.output_dir or type(self).INT_OUT_DIR
+            obs_out = self.output_dir or type(self).OBS_OUT_DIR
+            self._apply_ggir_filters()
+            try:
                 GG(
                     matched=matched,
                     intdir=type(self).INT_DIR,
@@ -162,6 +190,13 @@ class Pipe:
                     int_out_dir=int_out,
                     obs_out_dir=obs_out,
                 ).run_gg()
+            except Exception:
+                if save_error is None:
+                    raise
+                logger.exception("GGIR also failed after the staging failure")
+
+            if save_error is not None:
+                raise save_error
         finally:
             Save.remove_symlink_directories([type(self).INT_DIR, type(self).OBS_DIR])
 
