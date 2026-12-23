@@ -118,17 +118,29 @@ class Pipe:
             ).run_gg()
             return None
 
-        save_instance = Save(
-            intdir=type(self).INT_DIR,
-            obsdir=type(self).OBS_DIR,
-            rdssdir=type(self).RDSS_DIR,
-            token=self.token,
-            daysago=self.daysago,
-            symlink=False,
-            subject_ids=self.subject_ids,
-            study_filter=self.study_filter,
-            targeting_token=self.targeting_token,
-        )
+        # A staging failure must not block GGIR for sessions that are already
+        # staged: log it, run GGIR, then raise it so the run still ends as
+        # failed. Building Save already reads REDCap and RDSS, and exits
+        # (SystemExit) when REDCap returns nothing, so it is covered too.
+        # Manifest-only modes never run GGIR; there the error is raised as is.
+        save_instance = None
+        save_error = None
+        try:
+            save_instance = Save(
+                intdir=type(self).INT_DIR,
+                obsdir=type(self).OBS_DIR,
+                rdssdir=type(self).RDSS_DIR,
+                token=self.token,
+                daysago=self.daysago,
+                symlink=False,
+                subject_ids=self.subject_ids,
+                study_filter=self.study_filter,
+                targeting_token=self.targeting_token,
+            )
+        except (Exception, SystemExit) as exc:
+            if self.rebuild_manifest_only or self.reconcile_manifest_only:
+                raise
+            save_error = exc
 
         try:
             if self.rebuild_manifest_only:
@@ -142,21 +154,21 @@ class Pipe:
             if self.reconcile_manifest_only:
                 return save_instance.reconcile_manifest()
 
-            # A staging failure must not block GGIR for sessions that are
-            # already staged: log it, run GGIR, then raise it so the run still
-            # ends as failed. res/data.json keeps its last good content.
-            save_error = None
-            try:
-                matched = save_instance.save()
-            except Exception as exc:
-                logger.exception(
-                    "Staging failed; running GGIR on already staged files, "
-                    "then reporting the staging error"
-                )
-                save_error = exc
-                matched = {}
-
+            matched = {}
             if save_error is None:
+                try:
+                    matched = save_instance.save()
+                except (Exception, SystemExit) as exc:
+                    save_error = exc
+
+            if save_error is not None:
+                # res/data.json keeps its last good content.
+                logger.error(
+                    "Staging failed; running GGIR on already staged files, "
+                    "then reporting the staging error",
+                    exc_info=save_error,
+                )
+            else:
                 import json
                 import pathlib
 

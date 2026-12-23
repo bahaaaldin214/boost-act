@@ -15,7 +15,9 @@
 # Files that cannot be processed are skipped with a WARNING and never stop the
 # run: files with no ses-* folder in their path (for example the old flat layout
 # sub-X/accel/sub-X_ses-N_accel.csv), macOS "._" files, anything under a hidden
-# or .tmp-* folder, anything under a "derivatives" folder, and 0-byte files.
+# folder, anything under a "derivatives" folder, and 0-byte files. Data files in
+# a .tmp-* folder (left behind when a session renumbering was interrupted) are
+# always listed in full, because that session may exist nowhere else.
 # Sessions with no GGIR results yet are processed first. Each file runs in its
 # own worker, so one failing file does not take others with it. A summary is
 # printed at the end. Exit status is 1 only when nothing at all succeeded.
@@ -46,8 +48,10 @@ classify_candidates <- function(relative_files, sizes = NULL) {
     dir_parts <- parts[-length(parts)]
     if (startsWith(base, "._")) {
       reason[i] <- "appledouble"
+    } else if (any(startsWith(dir_parts, ".tmp-"))) {
+      reason[i] <- "tmp_folder"
     } else if (startsWith(base, ".") || any(startsWith(dir_parts, "."))) {
-      reason[i] <- "hidden_or_tmp"
+      reason[i] <- "hidden"
     } else if (any(dir_parts == "derivatives")) {
       reason[i] <- "derivatives"
     } else if (!any(grepl("^ses-", dir_parts))) {
@@ -175,6 +179,7 @@ run_study <- function(InputDir, OutputDir, ProjectDerivDir = "derivatives/GGIR-3
       pattern = "\\.(gt3x|csv)$",
       recursive = TRUE,
       include.dirs = FALSE,
+      all.files = TRUE,  # also see ._ files and .tmp-* folders, to report them
       full.names = TRUE,
       no.. = TRUE
     )
@@ -203,7 +208,12 @@ run_study <- function(InputDir, OutputDir, ProjectDerivDir = "derivatives/GGIR-3
   )
   report_skipped(RelativeFiles[skip_reason == "empty_file"], "that are 0 bytes:", .Machine$integer.max)
   report_skipped(RelativeFiles[skip_reason == "appledouble"], "that are macOS ._ files:", list_max)
-  report_skipped(RelativeFiles[skip_reason == "hidden_or_tmp"], "under a hidden or .tmp-* folder:", list_max)
+  report_skipped(
+    RelativeFiles[skip_reason == "tmp_folder"],
+    "in a .tmp-* folder left by an interrupted renumbering (possible stranded session, not processed):",
+    .Machine$integer.max
+  )
+  report_skipped(RelativeFiles[skip_reason == "hidden"], "that are hidden or in a hidden folder:", list_max)
   report_skipped(RelativeFiles[skip_reason == "derivatives"], "under a derivatives folder:", list_max)
   n_skipped <- sum(skip_reason != "")
   RelativeFiles <- kept

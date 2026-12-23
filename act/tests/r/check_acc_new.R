@@ -48,7 +48,7 @@ files <- c(
 reasons <- classify_candidates(files, sizes = c(10, 10, 10, 10, 10, 0))
 check("classify reasons", identical(
   reasons,
-  c("", "no_session_dir", "appledouble", "hidden_or_tmp", "derivatives", "empty_file")
+  c("", "no_session_dir", "appledouble", "tmp_folder", "derivatives", "empty_file")
 ))
 check("classify without sizes keeps 0-byte unknown",
       identical(classify_candidates(files[6]), ""))
@@ -127,6 +127,11 @@ check("warning names loose path", has("WARNING:   sub-T001/accel/sub-T001_ses-1_
 check("warning for loose file with no folder twin",
       has("WARNING: skipping 1 file\\(s\\) that have NO matching ses-\\* folder"))
 check("warning for 0-byte file", has("WARNING: skipping 1 file\\(s\\) that are 0 bytes"))
+check("stranded .tmp-* session reported by path",
+      has("WARNING: skipping 1 file\\(s\\) in a .tmp-\\* folder") &&
+        has("WARNING:   sub-T001/accel/.tmp-T001-3-3-to-4/sub-T001_ses-3_accel.csv"))
+check("macOS ._ file reported", has("WARNING: skipping 1 file\\(s\\) that are macOS ._ files"))
+check("skipped files counted", has("^files skipped before processing: 5$"))
 check("summary printed", has("==== GGIR run summary ====") && has("^ok: 4$") && has("^failed: 1$"))
 check("failed file listed with reason", has("sub-T004/accel/ses-1/sub-T004_ses-1_accel.csv : fake GGIR failure"))
 
@@ -148,5 +153,17 @@ Sys.setenv(GGIR_NCORES = "2")
 invisible(capture.output(res4 <- run_study(indir, outdir, deriv, ggir_fun = fake_ggir)))
 check("parallel run keeps per-file results",
       nrow(res4) == 5 && sum(res4$status == "ok") == 4 && sum(res4$status == "failed") == 1)
+
+# ---- a worker that dies takes only its own file with it (mc.preschedule) -----
+dying_ggir <- function(datadir, ...) {
+  if (grepl("sub-T004", datadir, fixed = TRUE)) tools::pskill(Sys.getpid(), tools::SIGKILL)
+  invisible(NULL)
+}
+invisible(capture.output(
+  res5 <- suppressWarnings(run_study(indir, outdir, deriv, ggir_fun = dying_ggir))
+))
+check("killed worker loses only its own file",
+      nrow(res5) == 5 && sum(res5$status == "ok") == 4 &&
+        identical(res5$file[res5$status == "failed"], "sub-T004/accel/ses-1/sub-T004_ses-1_accel.csv"))
 
 cat("ALL CHECKS PASSED\n")

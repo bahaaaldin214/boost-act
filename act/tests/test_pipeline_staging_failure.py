@@ -112,3 +112,55 @@ def test_ggir_failure_alone_still_raises(tmp_path, monkeypatch):
     with pytest.raises(FileNotFoundError):
         pipe.run_pipe()
     assert state["cleanup"] == 1
+
+
+@pytest.mark.parametrize(
+    "error", [SystemExit(1), RuntimeError("REDCap unreachable")], ids=["exit", "error"]
+)
+@pytest.mark.parametrize("stage", ["init", "save"])
+def test_ggir_runs_when_staging_exits_or_cannot_start(tmp_path, monkeypatch, stage, error):
+    state = {"cleanup": 0, "gg_ran": 0}
+
+    class FakeSave:
+        def __init__(self, **kwargs):
+            if stage == "init":
+                raise error
+
+        def save(self):
+            raise error
+
+        @staticmethod
+        def remove_symlink_directories(study_dirs):
+            state["cleanup"] += 1
+
+    class FakeGG:
+        def __init__(self, **kwargs):
+            assert kwargs["matched"] == {}
+
+        def run_gg(self):
+            state["gg_ran"] += 1
+
+    pipe_mod = _load_pipe(monkeypatch, tmp_path, FakeSave, FakeGG)
+    pipe = pipe_mod.Pipe(token="token", daysago=1, system="local")
+    with pytest.raises(type(error)) as excinfo:
+        pipe.run_pipe()
+
+    assert excinfo.value is error
+    assert state == {"cleanup": 1, "gg_ran": 1}
+    assert not (tmp_path / "res" / "data.json").exists()
+
+
+@pytest.mark.parametrize("mode", ["rebuild_manifest_only", "reconcile_manifest_only"])
+def test_manifest_modes_never_run_ggir_after_a_failed_start(tmp_path, monkeypatch, mode):
+    class FakeSave:
+        def __init__(self, **kwargs):
+            raise SystemExit(1)
+
+    class FakeGG:
+        def __init__(self, **kwargs):
+            raise AssertionError("GGIR must not run")
+
+    pipe_mod = _load_pipe(monkeypatch, tmp_path, FakeSave, FakeGG)
+    pipe = pipe_mod.Pipe(token="token", daysago=1, system="local", **{mode: True})
+    with pytest.raises(SystemExit):
+        pipe.run_pipe()
