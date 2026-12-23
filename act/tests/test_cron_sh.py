@@ -122,6 +122,7 @@ def test_overlapping_run_is_skipped_loudly(sandbox):
     assert f"held by PID {first.pid} (" in text
     assert "running for " in text
     assert f"lock taken by: PID {first.pid} on " in text
+    assert "pgrep -af acc_new.R" in text
     assert "RUN SKIPPED" in second.stderr
     assert TOKEN not in text + second.stderr
 

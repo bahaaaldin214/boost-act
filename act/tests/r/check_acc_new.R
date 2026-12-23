@@ -166,4 +166,20 @@ check("killed worker loses only its own file",
       nrow(res5) == 5 && sum(res5$status == "ok") == 4 &&
         identical(res5$file[res5$status == "failed"], "sub-T004/accel/ses-1/sub-T004_ses-1_accel.csv"))
 
+# ---- the installed.packages() cache is complete before any worker starts -----
+# Workers share tempdir(); if each fills the cache itself, one can read a
+# half-written file. A worker must find it there and leave it unchanged.
+cache_state <- function() {
+  file.info(list.files(tempdir(), "^libloc_.*[.]rds$", full.names = TRUE))[c("size", "mtime")]
+}
+cache_ggir <- function(datadir, ...) {
+  before <- cache_state()
+  utils::installed.packages()
+  if (nrow(before) == 0 || !identical(before, cache_state())) stop("package cache not ready")
+  invisible(NULL)
+}
+unlink(list.files(tempdir(), "^libloc_", full.names = TRUE))
+invisible(capture.output(res6 <- run_study(indir, outdir, deriv, ggir_fun = cache_ggir)))
+check("package cache is filled before workers start", nrow(res6) == 5 && all(res6$status == "ok"))
+
 cat("ALL CHECKS PASSED\n")

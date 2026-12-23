@@ -444,8 +444,12 @@ class QC:
             invalid_codes = clean_code[invalid_mask].unique()
 
             if len(invalid_codes) > 0:
+                # The CSV holds dates as text. A bad date must not hide the code.
                 invalid_dates = (
-                    calendar_dates[invalid_mask].dt.strftime("%Y-%m-%d").unique()
+                    pd.to_datetime(calendar_dates[invalid_mask], errors="coerce")
+                    .dt.strftime("%Y-%m-%d")
+                    .fillna("unknown date")
+                    .unique()
                 )
                 print(
                     f"Found invalid cleaning codes: {invalid_codes} on dates: {invalid_dates}"

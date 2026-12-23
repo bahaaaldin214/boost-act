@@ -29,7 +29,8 @@ describe_lock_holder() {
 
 # One run at a time. GGIR can take days; a second run writing the same output
 # folders caused duplicate rows before. The lock is held by this script and the
-# Python process it starts, and is released when both have exited.
+# Python process it starts, and is released when both have exited. The R
+# processes Python starts do not hold it.
 # A skipped run writes logs/<system>/<time>_SKIPPED.log and exits 75. The old
 # run is never killed automatically.
 # If flock or the lock file is unavailable the run goes ahead unlocked.
@@ -41,7 +42,9 @@ if command -v flock >/dev/null 2>&1 && { exec 9>>"${LOCK_FILE}"; } 2>/dev/null; 
     {
       echo "$(date '+%F %T') [ERROR] RUN SKIPPED: the previous boost-act run still holds the lock. Nothing was staged or processed."
       describe_lock_holder
-      echo "  If that run is stuck, stop it by hand and start cron.sh again."
+      echo "  R does not hold the lock, so GGIR can keep running after the PIDs above are stopped."
+      echo "  List it with: pgrep -af acc_new.R"
+      echo "  If that run is stuck, stop those R processes as well as the PIDs above. Start cron.sh again only when pgrep prints nothing."
     } 2>&1 | tee "${SKIP_LOG}" >&2
     exit 75
   fi

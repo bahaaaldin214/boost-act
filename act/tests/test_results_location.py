@@ -165,6 +165,25 @@ def test_qc_checks_current_results(make_qc, caplog):
     assert "QC READ NOTHING" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    "bad_date, expected", [(None, "2024-01-03"), ("not a date", "unknown date")]
+)
+def test_invalid_cleaning_code_is_reported_as_invalid(make_qc, bad_date, expected):
+    qc, root, _ = make_qc
+    folder = _write_results(_current(root, "sub-T001", "ses-1"), "sub-T001", "ses-1")
+    path = folder / "part5_daysummary_MM_x.csv"
+    day = pd.read_csv(path)
+    day.loc[2, "cleaningcode"] = 5
+    if bad_date:
+        day.loc[2, "calendar_date"] = bad_date
+    day.to_csv(path, index=False)
+
+    assert qc.qc() == 1
+    message = pd.read_csv(qc.csv_path)["Cleaning_Code"].iloc[0]
+    assert message.startswith("ERROR: Invalid cleaning code found")
+    assert message.endswith(f"Invalid codes: 5 on date(s): {expected}")
+
+
 def test_qc_says_when_it_read_nothing(make_qc, caplog):
     qc, root, plotted = make_qc
     _session(root, "sub-T001", "ses-1").mkdir(parents=True)

@@ -357,6 +357,10 @@ run_study <- function(InputDir, OutputDir, ProjectDerivDir = "derivatives/GGIR-3
   if (length(GGIRfiles) > 0) {
     # mc.preschedule = FALSE: one worker per file, started in list order. A
     # worker that dies (for example out of memory) only loses its own file.
+    # GGIR calls installed.packages(), which keeps a cache file in the temp
+    # folder all workers share. Fill it first: otherwise one worker can read it
+    # while another is still writing it ("error reading from connection").
+    invisible(utils::installed.packages())
     raw_results <- parallel::mclapply(
       GGIRfiles, process_one,
       mc.cores = ncores, mc.preschedule = FALSE
